@@ -27,6 +27,23 @@ import {
 /** 请求时注入的 instructions 消息 id，不写入会话数组 */
 const INSTRUCTIONS_ID = '__instructions'
 
+/**
+ * 本轮新推的 assistant 是否已经有用户能看到的内容。
+ * step-start、空白文本、空思考块都不算——它们渲染出来就是「未生成内容」。
+ */
+function assistantHasVisibleContent(message: UIMessage): boolean {
+  for (const part of message.parts) {
+    if (part.type === 'text' || part.type === 'reasoning') {
+      if (part.text.trim()) return true
+      continue
+    }
+    if (part.type === 'file' || part.type === 'dynamic-tool' || part.type.startsWith('tool-')) {
+      return true
+    }
+  }
+  return false
+}
+
 export type ChatTool = {
   description: string
   /** JSON Schema，作为 OpenAI function.parameters */
@@ -77,7 +94,8 @@ export interface ChatOptions<UI_MESSAGE extends UIMessage = UIMessage>
  * 与 AI SDK 的 Chat 语义对齐：
  * - 手写 onToolCall 时不要 await addToolOutput（会互等死锁），fire-and-forget 即可。
  * - 传入 tools.execute 时库内部处理执行与回填，调用方不必碰这条回路。
- * - abort 保留半截消息并把状态收敛回 ready；错误则置为 error 并保留消息。
+ * - abort 保留已写出的内容并把状态收敛回 ready；错误则置为 error 并保留已写出的内容。
+ * - 本轮新推的 assistant 在出错或被中断时若仍没有任何可见内容，会从消息列表收回。
  */
 export class Chat<UI_MESSAGE extends UIMessage = UIMessage> {
   /** 会话唯一标识 */
@@ -437,6 +455,14 @@ export class Chat<UI_MESSAGE extends UIMessage = UIMessage> {
         }
       }
       this.streamScheduler.flush(buildLatestSnapshot(), commit)
+      // flush 会把占位快照写回数组，收回必须放在它之后。
+      // 只收本轮新推的消息；工具续跑复用的 assistant 即使本轮没写出新字也要留下。
+      if (!reuseAssistant && (isError || isAbort) && !assistantHasVisibleContent(streamState.message)) {
+        const last = this.lastMessage
+        if (last?.id === streamState.message.id && last.role === 'assistant') {
+          this.state.popMessage()
+        }
+      }
       try {
         this.onFinish?.({
           message: streamState.message,

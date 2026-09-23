@@ -250,6 +250,23 @@ describe('Chat 工具回路', () => {
     expect(chat.status).toBe('ready')
   })
 
+  it('工具续跑在写出新内容前失败 → 保留已有 assistant', async () => {
+    const { fetch } = mockFetch([sseResponse(toolTurn), new Response('boom', { status: 500 })])
+    const chat = new Chat({
+      api: '/api/chat',
+      fetch,
+      sendAutomaticallyWhen: AUTO_SUBMIT,
+      onToolCall: ({ toolCall }) => {
+        void chat.addToolOutput({ toolCallId: toolCall.toolCallId, output: { ok: 1 } })
+      },
+    })
+    await chat.sendMessage({ text: 'hi' })
+    expect(chat.status).toBe('error')
+    expect(chat.messages).toHaveLength(2)
+    expect(chat.messages[1].role).toBe('assistant')
+    expect(chat.messages[1].parts.some((p) => p.type.startsWith('tool-'))).toBe(true)
+  })
+
   it('onToolCall 里 await addToolOutput 会死锁 → 文档行为：fire-and-forget 不阻塞', async () => {
     // 该测试保证 onToolCall 在流处理中被 await，但 addToolOutput 不需要等待流结束即可更新状态
     const { fetch } = mockFetch([sseResponse(toolTurn), sseResponse(textStreamChunks('续跑成功'))])
@@ -325,6 +342,80 @@ describe('Chat 中断与错误', () => {
     await chat.sendMessage({ text: 'hi' })
     expect(chat.status).toBe('error')
     expect(chat.error?.message).toContain('upstream exploded')
+  })
+
+  it('请求在产出可见内容前失败 → 收回空 assistant 占位', async () => {
+    const messages: UIMessage[] = []
+    const { fetch } = mockFetch([new Response('unavailable', { status: 503 })])
+    const onFinish = vi.fn()
+    const chat = new Chat({ api: '/api/chat', fetch, messages, onFinish })
+    await chat.sendMessage({ text: 'hi' })
+    expect(chat.status).toBe('error')
+    expect(messages).toHaveLength(1)
+    expect(messages[0].role).toBe('user')
+    expect(chat.messages).toBe(messages)
+    const arg = onFinish.mock.calls[0][0]
+    expect(arg.isError).toBe(true)
+    expect(arg.messages).toHaveLength(1)
+    expect(arg.messages[0].role).toBe('user')
+  })
+
+  it('只有 step-start 或空白文本的失败 → 同样收回占位', async () => {
+    const { fetch } = mockFetch([
+      sseResponse([
+        { type: 'start', messageId: 'a1' },
+        { type: 'start-step' },
+        { type: 'text-start', id: 't1' },
+        { type: 'text-delta', id: 't1', delta: '   ' },
+        { type: 'error', errorText: '渠道炸了' },
+      ]),
+    ])
+    const chat = new Chat({ api: '/api/chat', fetch })
+    await chat.sendMessage({ text: 'hi' })
+    expect(chat.status).toBe('error')
+    expect(chat.messages).toHaveLength(1)
+    expect(chat.messages[0].role).toBe('user')
+  })
+
+  it('错误前已写出思考内容 → 保留 assistant', async () => {
+    const { fetch } = mockFetch([
+      sseResponse([
+        { type: 'start', messageId: 'a1' },
+        { type: 'reasoning-start', id: 'r1' },
+        { type: 'reasoning-delta', id: 'r1', delta: '先想一下' },
+        { type: 'error', errorText: '渠道炸了' },
+      ]),
+    ])
+    const chat = new Chat({ api: '/api/chat', fetch })
+    await chat.sendMessage({ text: 'hi' })
+    expect(chat.status).toBe('error')
+    expect(chat.messages).toHaveLength(2)
+    expect(
+      chat.messages[1].parts.some((p) => p.type === 'reasoning' && (p as { text: string }).text === '先想一下'),
+    ).toBe(true)
+  })
+
+  it('中断发生在任何可见内容之前 → 收回空占位', async () => {
+    const fetchFn = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal
+      if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')
+      await new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'))
+        })
+      })
+      throw new Error('unreachable')
+    }) as unknown as typeof globalThis.fetch
+
+    const chat = new Chat({ api: '/api/chat', fetch: fetchFn })
+    const sendPromise = chat.sendMessage({ text: 'hi' })
+    await waitForCondition(() => chat.status === 'submitted')
+    chat.stop()
+    await sendPromise
+
+    expect(chat.status).toBe('ready')
+    expect(chat.messages).toHaveLength(1)
+    expect(chat.messages[0].role).toBe('user')
   })
 })
 
